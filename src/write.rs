@@ -1161,6 +1161,56 @@ impl<W: Write + Seek> ZipWriter<W> {
         Ok(())
     }
 
+    /// Create a file in the archive whose contents are written already compressed, by the
+    /// method `options` names: what's written through the [`Write`] implementation goes into the
+    /// archive as it is. This lets the data be compressed elsewhere, such as in parallel pieces,
+    /// for a method whose streams can be joined, as DEFLATE's can after a sync flush.
+    ///
+    /// The file must be finished with [`Self::finish_precompressed_file`], given the CRC-32 and
+    /// size of the data before it was compressed. It can't be encrypted.
+    pub fn start_precompressed_file<S: ToString, T: FileOptionExtension>(
+        &mut self,
+        name: S,
+        options: FileOptions<'_, '_, T>,
+    ) -> ZipResult<()> {
+        if options.has_encryption() {
+            return Err(invalid!("A precompressed file can't be encrypted"));
+        }
+        let name = name.to_string();
+        let mut options = FileOptions {
+            name: Some(name.as_bytes()),
+            ..options
+        };
+        options.normalize();
+        self.start_entry(name.as_bytes(), options, None)?;
+        // `finish_file` records the sizes and CRC-32 from what this file's stats hold
+        self.writing_raw = false;
+        Ok(())
+    }
+
+    /// Finish a file started with [`Self::start_precompressed_file`]. `crc32` and
+    /// `uncompressed_size` are those of its data before it was compressed; its compressed size
+    /// is what was written.
+    pub fn finish_precompressed_file(
+        &mut self,
+        crc32: u32,
+        uncompressed_size: u64,
+    ) -> ZipResult<()> {
+        if !self.writing_to_file {
+            return Err(ZipError::Io(io::Error::other("No file has been started")));
+        }
+        let large_file = self.files.last().is_some_and(|(_, file)| file.large_file);
+        if uncompressed_size >= ZIP64_BYTES_THR && !large_file {
+            let _ = self.abort_file();
+            return Err(ZipError::Io(io::Error::other(
+                "Large file option has not been set",
+            )));
+        }
+        self.stats.hasher = Hasher::new_with_initial_len(crc32, uncompressed_size);
+        self.stats.bytes_written = uncompressed_size;
+        self.finish_file()
+    }
+
     /// Copy over the entire contents of another archive verbatim.
     ///
     /// This method extracts file metadata from the `source` archive, then simply performs a single
